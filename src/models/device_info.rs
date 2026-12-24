@@ -64,13 +64,15 @@ impl DeviceInfo {
             .is_some_and(|t| t.to_uppercase().starts_with("SMART."))
     }
 
-    /// A newer Kasa device (`SMART.KASAPLUG`, `SMART.KASASWITCH`, …). The
-    /// cloud passthrough answers "Device is offline" for these, so they are
-    /// read and switched through their thing shadow instead.
+    /// A newer SMART switching device (`SMART.KASA*` such as `SMART.KASASWITCH`,
+    /// or `SMART.TAPOPLUG` such as a P100). The cloud passthrough answers
+    /// "Device is offline" for these, so they are read and switched through
+    /// their thing shadow instead, with their own app's login.
     pub fn uses_shadow(&self) -> bool {
-        self.device_type
-            .as_deref()
-            .is_some_and(|t| t.to_uppercase().starts_with("SMART.KASA"))
+        self.device_type.as_deref().is_some_and(|t| {
+            let t = t.to_uppercase();
+            t.starts_with("SMART.KASA") || t.starts_with("SMART.TAPOPLUG")
+        })
     }
 
     pub fn alias_or_name(&self) -> &str {
@@ -160,6 +162,13 @@ mod tests {
         assert!(switch.is_smart_device() && switch.uses_shadow());
         assert!(!switch.is_tapo_device());
         assert_eq!(switch.alias_or_name(), "Garage Lamp");
+        // Tapo plugs (P100/P110) are also driven through their thing shadow.
+        let tapo_plug = json!({
+            "deviceId": "d6", "alias": "U21hcnRlIFN0ZWNrZG9zZQ==",
+            "deviceModel": "P100(EU)", "deviceType": "SMART.TAPOPLUG"
+        });
+        let p100 = DeviceInfo::from_cloud(&tapo_plug, CloudType::Kasa).unwrap();
+        assert!(p100.is_tapo_device() && p100.uses_shadow());
         assert!(!plug.uses_shadow() && !lock.uses_shadow());
         let plain = json!({"deviceId": "d4", "alias": "Porch Light"});
         assert_eq!(

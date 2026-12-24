@@ -1,8 +1,9 @@
-//! Newer Kasa hardware (`SMART.KASA*`, e.g. an HS200 v5 switch) through its
-//! thing shadow on the NBU app-server, the route the current Kasa app uses.
-//! The cloud passthrough answers "Device is offline" (-20571) for these
-//! devices whether or not they are connected, so `power` and `devices get`
-//! come here for them instead.
+//! Newer Kasa and Tapo hardware (`SMART.KASA*`, e.g. an HS200 v5 switch, and
+//! `SMART.TAPO*`, e.g. a P100 plug) through its thing shadow on the NBU
+//! app-server, the route the current Kasa and Tapo apps use. The cloud
+//! passthrough answers "Device is offline" (-20571) for these devices
+//! whether or not they are connected, so `power` and `devices get` come here
+//! for them instead.
 
 use std::future::Future;
 
@@ -48,15 +49,30 @@ fn on_of(state: &Value) -> Option<bool> {
     }
 }
 
-/// Shadows are read with the Kasa login, presenting the Kasa app's
-/// identity: these devices are registered in the Kasa app, and the same
-/// call with the Tapo login is refused (HTTP 403).
-const SHADOW_LOGIN: CloudType = CloudType::Kasa;
+/// Which login may read a device's thing shadow: Kasa devices are registered
+/// in the Kasa app, Tapo devices in the Tapo app. The other login is refused
+/// with HTTP 403 ("can not access tapo device" / `{"code": "auth"}`).
+fn shadow_login(device: &Listed) -> CloudType {
+    if device.info.is_tapo_device() {
+        CloudType::Tapo
+    } else {
+        CloudType::Kasa
+    }
+}
 
-/// A shadow session: the tokens and an NBU client presenting the Kasa
-/// app's identity. Calls refresh the Kasa token once if it has lapsed.
+/// The app identity to present on the NBU app-server for each login.
+fn shadow_app_identity(cloud: CloudType) -> (&'static str, &'static str) {
+    match cloud {
+        CloudType::Kasa => (cloud.app_type(), cloud.app_version()),
+        CloudType::Tapo => ("TP-Link_Tapo_Android", nbu::APP_VERSION),
+    }
+}
+
+/// A shadow session: the tokens and an NBU client presenting that app's
+/// identity. Calls refresh the token once if it has lapsed.
 struct Shadows<'a> {
     ctx: &'a Ctx<'a>,
+    cloud: CloudType,
     tokens: TokenSet,
     client: NbuClient,
 }
@@ -68,14 +84,15 @@ impl<'a> Shadows<'a> {
         Fut: Future<Output = Result<T, AppError>>,
     {
         let client = &self.client;
+        let cloud = self.cloud;
         session::with_refresh(
             self.ctx.sessions,
             &mut self.tokens,
-            SHADOW_LOGIN,
+            cloud,
             self.ctx.verbose,
             |t| {
                 let token = t
-                    .cloud_access(SHADOW_LOGIN)
+                    .cloud_access(cloud)
                     .map(|(k, _)| k)
                     .unwrap_or_default();
                 op(client.with_token(&token))
@@ -85,17 +102,21 @@ impl<'a> Shadows<'a> {
     }
 }
 
-/// The app-server host for the Kasa login, from `getAppServiceUrl` on the
-/// Kasa cloud. Not cached: the session item is only written by sign-ins
+/// The app-server host for `cloud`, from `getAppServiceUrl` on its regional
+/// cloud. Not cached: the session item is only written by sign-ins
 /// and refreshes.
-async fn kasa_app_server(ctx: &Ctx<'_>, tokens: &mut TokenSet) -> Result<String, CliError> {
+async fn app_server(
+    ctx: &Ctx<'_>,
+    tokens: &mut TokenSet,
+    cloud: CloudType,
+) -> Result<String, CliError> {
     let verbose = ctx.verbose;
-    session::with_refresh(ctx.sessions, tokens, SHADOW_LOGIN, verbose, |t| {
-        let access = t.cloud_access(SHADOW_LOGIN);
+    session::with_refresh(ctx.sessions, tokens, cloud, verbose, |t| {
+        let access = t.cloud_access(cloud);
         let term_id = t.term_id.clone();
         async move {
             let (token, regional_url) = access?;
-            let api = TPLinkApi::new(Some(regional_url), verbose, Some(term_id), SHADOW_LOGIN)?;
+            let api = TPLinkApi::new(Some(regional_url), verbose, Some(term_id), cloud)?;
             api.get_app_service_url(&token, nbu::APP_SERVER_SERVICE_ID)
                 .await
         }
@@ -103,20 +124,22 @@ async fn kasa_app_server(ctx: &Ctx<'_>, tokens: &mut TokenSet) -> Result<String,
     .await
 }
 
-async fn connect<'a>(ctx: &'a Ctx<'a>) -> Result<Shadows<'a>, CliError> {
+async fn connect<'a>(ctx: &'a Ctx<'a>, cloud: CloudType) -> Result<Shadows<'a>, CliError> {
     let mut tokens = ctx.session()?;
-    let base = kasa_app_server(ctx, &mut tokens).await?;
-    let (token, _) = tokens.cloud_access(SHADOW_LOGIN)?;
+    let base = app_server(ctx, &mut tokens, cloud).await?;
+    let (token, _) = tokens.cloud_access(cloud)?;
+    let (app_name, app_version) = shadow_app_identity(cloud);
     let client = NbuClient::new_as(
         &base,
         &token,
         &tokens.term_id,
         ctx.verbose,
-        SHADOW_LOGIN.app_type(),
-        SHADOW_LOGIN.app_version(),
+        app_name,
+        app_version,
     )?;
     Ok(Shadows {
         ctx,
+        cloud,
         tokens,
         client,
     })
@@ -144,36 +167,40 @@ async fn read_one(tapo: &mut Shadows<'_>, id: &str) -> Result<Shadow, CliError> 
 
 /// Mark shadow devices whose shadow carries a reported on/off state as
 /// online. The getDeviceList status comes from the passthrough route, which
-/// calls every `SMART.KASA*` device offline. The shadow has no connection
-/// timestamp, so this is "the cloud has its state", not a live ping.
+/// calls these SMART devices offline. The shadow has no connection timestamp,
+/// so this is "the cloud has its state", not a live ping.
 /// Best-effort: on failure the list keeps the cloud's status.
 pub async fn mark_reachable(ctx: &Ctx<'_>, devices: &mut [Listed]) {
-    let ids: Vec<String> = devices
-        .iter()
-        .filter(|d| d.info.uses_shadow() && d.child_id.is_none())
-        .map(|d| d.info.id().to_string())
-        .collect();
-    if ids.is_empty() {
-        return;
-    }
-    let read = async {
-        let mut s = connect(ctx).await?;
-        read_many(&mut s, &ids).await
-    };
-    match read.await {
-        Ok(shadows) => {
-            for shadow in shadows.iter().filter(|s| s.is_on().is_some()) {
-                let Some(name) = shadow.raw.get("thingName").and_then(Value::as_str) else {
-                    continue;
-                };
-                for d in devices.iter_mut().filter(|d| d.info.id() == name) {
-                    d.info.status = Some(1);
+    for cloud in [CloudType::Kasa, CloudType::Tapo] {
+        let ids: Vec<String> = devices
+            .iter()
+            .filter(|d| {
+                d.info.uses_shadow() && d.child_id.is_none() && shadow_login(d) == cloud
+            })
+            .map(|d| d.info.id().to_string())
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let read = async {
+            let mut s = connect(ctx, cloud).await?;
+            read_many(&mut s, &ids).await
+        };
+        match read.await {
+            Ok(shadows) => {
+                for shadow in shadows.iter().filter(|s| s.is_on().is_some()) {
+                    let Some(name) = shadow.raw.get("thingName").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    for d in devices.iter_mut().filter(|d| d.info.id() == name) {
+                        d.info.status = Some(1);
+                    }
                 }
             }
-        }
-        Err(e) => {
-            if ctx.verbose {
-                eprintln!("Shadow states could not be read: {e} (non-fatal)");
+            Err(e) => {
+                if ctx.verbose {
+                    eprintln!("Shadow states could not be read ({cloud}): {e} (non-fatal)");
+                }
             }
         }
     }
@@ -181,7 +208,7 @@ pub async fn mark_reachable(ctx: &Ctx<'_>, devices: &mut [Listed]) {
 
 /// Whether `device` is on, from its shadow.
 pub async fn power_status(ctx: &Ctx<'_>, device: &Listed) -> Result<Option<bool>, CliError> {
-    let mut tapo = connect(ctx).await?;
+    let mut tapo = connect(ctx, shadow_login(device)).await?;
     Ok(read_one(&mut tapo, device.info.id()).await?.is_on())
 }
 
@@ -193,7 +220,7 @@ const READ_BACK_PAUSE: std::time::Duration = std::time::Duration::from_millis(75
 /// then read the shadow back: the write's answer proves nothing, so the
 /// state returned is the one the device reports (`None` if it never does).
 pub async fn set_power(ctx: &Ctx<'_>, device: &Listed, on: bool) -> Result<Option<bool>, CliError> {
-    let mut tapo = connect(ctx).await?;
+    let mut tapo = connect(ctx, shadow_login(device)).await?;
     let id = device.info.id().to_string();
     let current = read_one(&mut tapo, &id).await?;
     let version = current.version() + 1;
@@ -222,7 +249,7 @@ pub async fn set_power(ctx: &Ctx<'_>, device: &Listed, on: bool) -> Result<Optio
 
 /// What `devices get` shows for a shadow device: its reported state.
 pub async fn sys_info(ctx: &Ctx<'_>, device: &Listed) -> Result<Option<Value>, CliError> {
-    let mut tapo = connect(ctx).await?;
+    let mut tapo = connect(ctx, shadow_login(device)).await?;
     Ok(read_one(&mut tapo, device.info.id())
         .await?
         .reported()

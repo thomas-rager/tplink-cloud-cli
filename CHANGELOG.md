@@ -10,6 +10,11 @@
 - Their names are decoded like Tapo's (the firmware base64-encodes them), so they resolve by name.
 - `devices list|search` show them online when the cloud holds their reported state, in place of the
   passthrough's "offline". The shadow carries no connection time, so this is not a live ping.
+- Tapo plugs typed `SMART.TAPOPLUG` (P100/P110) use the same thing-shadow route, with the Tapo login
+  instead of the Kasa login: the Kasa login gets `403 can not access tapo device`, and the Kasa cloud's
+  passthrough reports `-20571 "Device is offline"` even while the plug is connected. `power` and
+  `devices get` therefore read and switch them through their shadow. Other `SMART.TAPO*` devices are
+  unchanged and still use the passthrough.
 - The MCP tools are unchanged and still treat these devices as offline.
 
 ## 0.4.0 — 2026-11-04
