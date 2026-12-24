@@ -16,6 +16,7 @@
 //! shares (`session::refresh`). No tool moves a legacy session or creates a keychain item.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use pk_cli_core::CliError;
@@ -23,7 +24,6 @@ use pk_cli_mcp::{
     parse_args, Clock, ListArgs, Page, PageRequest, ResponseFormat, SendDeadline, Server,
     SystemClock, ToolDef, ToolError, ToolOutput, Toolset,
 };
-use pk_cli_secrets::CredentialStore;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,7 +32,7 @@ use crate::error::AppError;
 use crate::models::device::Device;
 use crate::models::device_type::DeviceType;
 use crate::resolve::{self, Fetched, Listed, Patience};
-use crate::session::{SecretItems, Sessions, TokenSet};
+use crate::session::{Backend, SecretItems, Sessions, TokenSet};
 
 pub const DEVICES_TOOL: &str = "tplink_devices";
 pub const STATE_TOOL: &str = "tplink_device_state";
@@ -255,7 +255,7 @@ fn what_became_of(sent: Result<Option<Value>, AppError>) -> Result<Sent, CliErro
 
 type OpenSessions<S> = Box<dyn Fn() -> Sessions<S> + Send + Sync>;
 
-pub struct LiveSource<S: SecretItems = CredentialStore> {
+pub struct LiveSource<S: SecretItems = Backend> {
     sessions: OpenSessions<S>,
     patience: Patience,
 }
@@ -263,6 +263,11 @@ pub struct LiveSource<S: SecretItems = CredentialStore> {
 impl LiveSource {
     pub fn new() -> Self {
         Self::over(Sessions::new)
+    }
+
+    /// Use the `--session-file` / `TPLC_SESSION_FILE` store (`None` = keychain).
+    pub fn with_session_file(path: Option<PathBuf>) -> Self {
+        Self::over(move || Sessions::with_session_file(path.clone()))
     }
 }
 

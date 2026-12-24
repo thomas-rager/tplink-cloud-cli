@@ -249,8 +249,13 @@ pub async fn login(ctx: &Ctx<'_>, args: &LoginOpts) -> Result<i32, CliError> {
     ctx.store.save(&cfg)?;
 
     if !ctx.quiet {
+        let storage = if ctx.sessions.is_file_store() {
+            "session file"
+        } else {
+            "OS keychain"
+        };
         eprintln!(
-            "session stored in the OS keychain ({})",
+            "session stored in the {storage} ({})",
             ctx.sessions.service()
         );
     }
@@ -309,7 +314,7 @@ pub fn status(ctx: &Ctx<'_>) -> Result<(), CliError> {
     match &session {
         Some(t) => {
             st.username = Some(t.username.clone());
-            st.credential_in_keychain = Some(true);
+            st.credential_in_keychain = Some(!ctx.sessions.is_file_store());
             st.session_valid = Some(t.refresh_token.is_some());
             extra.insert("kasa_regional_url".into(), json!(t.regional_url));
             extra.insert("tapo_authenticated".into(), json!(t.has_tapo()));

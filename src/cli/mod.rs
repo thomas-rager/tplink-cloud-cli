@@ -35,6 +35,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH", env = "TPLC_CONFIG")]
     pub config: Option<PathBuf>,
 
+    /// Store the session tokens in a 0600 file instead of the OS keychain.
+    #[arg(long, global = true, value_name = "PATH", env = "TPLC_SESSION_FILE")]
+    pub session_file: Option<PathBuf>,
+
     /// Deprecated no-op: text is now the default output (use --json for JSON).
     #[arg(short = 't', long = "table", global = true, hide = true)]
     pub table: bool,

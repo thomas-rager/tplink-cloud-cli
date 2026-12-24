@@ -62,7 +62,13 @@ pub fn run(cli: &Cli) -> Result<i32, CliError> {
         // `tools/list` touches no credential, the server runs its own runtime, and each call
         // reads the session as it is then, so a later `auth login` applies to a running server.
         Command::Mcp(args) => {
-            return pk_cli_mcp::run(args, mcp::TplinkTools::new(mcp::LiveSource::new())).map(|()| 0)
+            return pk_cli_mcp::run(
+                args,
+                mcp::TplinkTools::new(mcp::LiveSource::with_session_file(
+                    cli.session_file.clone(),
+                )),
+            )
+            .map(|()| 0)
         }
         Command::Completions { shell } => {
             clap_complete::generate(*shell, &mut Cli::command(), BIN, &mut std::io::stdout());
@@ -94,7 +100,7 @@ pub fn run(cli: &Cli) -> Result<i32, CliError> {
     };
 
     let cfg: Config = store.load()?;
-    let sessions = Sessions::new();
+    let sessions = Sessions::with_session_file(cli.session_file.clone());
     let ctx = Ctx {
         json: cli.common.json,
         verbose: cli.common.verbose,
