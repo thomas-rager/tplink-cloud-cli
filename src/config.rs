@@ -1,6 +1,7 @@
 //! Non-secret settings (`~/.config/tplc/config.json`, or `--config` /
-//! `$TPLC_CONFIG`). Session tokens never live here — they are keychain-only
-//! (`piekstra.tplc`, see `session.rs`).
+//! `$TPLC_CONFIG`). Session tokens never live here — they live in the OS
+//! keychain (`piekstra.tplc`) or, with `--session-file` / `$TPLC_SESSION_FILE`,
+//! in a separate 0600 session file (see `session.rs`).
 
 use serde::{Deserialize, Serialize};
 

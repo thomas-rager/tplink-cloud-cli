@@ -1,5 +1,8 @@
-//! The stored session: one keychain item under `piekstra.tplc` holding the
-//! Kasa and Tapo tokens, plus a second item for a login parked mid-MFA.
+//! The stored session: one item holding the Kasa and Tapo tokens, plus a
+//! second item for a login parked mid-MFA. By default the items live in the
+//! OS keychain under `piekstra.tplc`; with `--session-file` /
+//! `TPLC_SESSION_FILE` they live in one 0600 JSON file instead, so headless
+//! automation does not need an unlocked desktop keyring.
 //!
 //! Keychain layout (service `piekstra.tplc`):
 //!   `session`     → JSON [`TokenSet`]
@@ -11,17 +14,21 @@
 //! `CredentialStore::migrate_from` (read old → write new → delete old,
 //! converging on repeated runs), the per-field one here, in the same order —
 //! so a failure midway leaves the old layout intact and the next run retries.
+//! File mode is a separate store and performs no keychain migration.
 //!
-//! [`Sessions`] talks to the keychain through the [`SecretItems`] seam:
-//! `CredentialStore` in the binary, an in-memory store in the tests, so the
-//! migration order is asserted without a keychain (an ad-hoc-signed test
-//! binary reading a real item is a macOS prompt per run).
+//! [`Sessions`] talks to the store through the [`SecretItems`] seam:
+//! `Backend` (OS keychain or file) in the binary, an in-memory store in the
+//! tests, so the migration order is asserted without a keychain (an
+//! ad-hoc-signed test binary reading a real item is a macOS prompt per run).
 //!
 //! No password is ever stored. `auth login` exchanges it for tokens and
 //! forgets it.
 
+use std::env;
+use std::fs::{self, OpenOptions};
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_core::CliError;
@@ -33,6 +40,8 @@ use crate::api::cloud_type::CloudType;
 use crate::error::AppError;
 
 pub const BIN: &str = "tplc";
+/// Environment variable (and `--session-file` default) selecting the file-backed session store.
+pub const SESSION_FILE_ENV: &str = "TPLC_SESSION_FILE";
 /// The pre-spec keychain service name (read for migration only).
 const LEGACY_SERVICE: &str = "tplc";
 const SESSION_KEY: &str = "session";
@@ -213,9 +222,276 @@ impl SecretItems for CredentialStore {
     }
 }
 
+/// Optional file-backed item store (`--session-file` / `TPLC_SESSION_FILE`):
+/// one 0600 JSON object holding the same `session` / `mfa_pending` items as
+/// the OS keychain. No keyring/D-Bus is touched in this mode, so a headless
+/// background job does not need an unlocked desktop keyring. The file is
+/// checked to be a regular, non-symlink file with no group/other access;
+/// writes are atomic (0600 temp file in the same directory, then rename).
+pub struct FileStore {
+    path: PathBuf,
+}
+
+impl FileStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    fn read_map(&self) -> Result<serde_json::Map<String, serde_json::Value>, CliError> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return Err(CliError::Other(format!(
+                        "session file {} is a symlink; refusing to use it",
+                        self.path.display()
+                    )));
+                }
+                if !md.file_type().is_file() {
+                    return Err(CliError::Other(format!(
+                        "session file {} is not a regular file",
+                        self.path.display()
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = md.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        return Err(CliError::Other(format!(
+                            "session file {} has permissions {:04o}; expected 0600",
+                            self.path.display(),
+                            mode
+                        )));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(serde_json::Map::new());
+            }
+            Err(e) => {
+                return Err(CliError::Other(format!(
+                    "reading session file {}: {e}",
+                    self.path.display()
+                )));
+            }
+        }
+        let bytes = fs::read(&self.path).map_err(|e| {
+            CliError::Other(format!(
+                "reading session file {}: {e}",
+                self.path.display()
+            ))
+        })?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(serde_json::Map::new());
+        }
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            CliError::Other(format!(
+                "session file {} is not valid JSON: {e}",
+                self.path.display()
+            ))
+        })?;
+        value.as_object().cloned().ok_or_else(|| {
+            CliError::Other(format!(
+                "session file {} must contain a JSON object",
+                self.path.display()
+            ))
+        })
+    }
+
+    fn write_map(&self, map: &serde_json::Map<String, serde_json::Value>) -> Result<(), CliError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        if let Some(parent) = &parent {
+            fs::create_dir_all(parent).map_err(|e| {
+                CliError::Other(format!(
+                    "creating session file directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let file_name = self.path.file_name().ok_or_else(|| {
+            CliError::Other(format!(
+                "session file path {} has no file name",
+                self.path.display()
+            ))
+        })?;
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp-{}", uuid::Uuid::new_v4()));
+        let tmp = parent
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."))
+            .join(tmp_name);
+        let bytes = serde_json::to_vec_pretty(map)
+            .map_err(|e| CliError::Other(format!("encoding session file: {e}")))?;
+        let result = (|| -> Result<(), CliError> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp).map_err(|e| {
+                CliError::Other(format!(
+                    "creating temporary session file {}: {e}",
+                    tmp.display()
+                ))
+            })?;
+            f.write_all(&bytes).map_err(|e| {
+                CliError::Other(format!(
+                    "writing session file {}: {e}",
+                    self.path.display()
+                ))
+            })?;
+            f.write_all(b"\n").map_err(|e| {
+                CliError::Other(format!(
+                    "writing session file {}: {e}",
+                    self.path.display()
+                ))
+            })?;
+            f.sync_all().map_err(|e| {
+                CliError::Other(format!(
+                    "syncing session file {}: {e}",
+                    self.path.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                    CliError::Other(format!("setting permissions on session file: {e}"))
+                })?;
+            }
+            fs::rename(&tmp, &self.path).map_err(|e| {
+                CliError::Other(format!(
+                    "replacing session file {}: {e}",
+                    self.path.display()
+                ))
+            })?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    fn get_item(&self, key: &str) -> Result<Option<String>, CliError> {
+        let map = self.read_map()?;
+        Ok(map.get(key).map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }))
+    }
+
+    fn get_json_item<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, CliError> {
+        let map = self.read_map()?;
+        let Some(value) = map.get(key) else {
+            return Ok(None);
+        };
+        serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|e| {
+                CliError::Other(format!(
+                    "session file {} item `{key}` unreadable: {e}",
+                    self.path.display()
+                ))
+            })
+    }
+
+    fn set_json_item<T: Serialize>(&self, key: &str, value: &T) -> Result<(), CliError> {
+        let mut map = self.read_map()?;
+        let value = serde_json::to_value(value)
+            .map_err(|e| CliError::Other(format!("encoding session file item `{key}`: {e}")))?;
+        map.insert(key.to_string(), value);
+        self.write_map(&map)
+    }
+
+    fn delete_item(&self, key: &str) -> Result<bool, CliError> {
+        let mut map = self.read_map()?;
+        let removed = map.remove(key).is_some();
+        if !removed {
+            return Ok(false);
+        }
+        if map.is_empty() {
+            match fs::remove_file(&self.path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Err(e) => Err(CliError::Other(format!(
+                    "removing session file {}: {e}",
+                    self.path.display()
+                ))),
+            }
+        } else {
+            self.write_map(&map)?;
+            Ok(true)
+        }
+    }
+}
+
+/// The store chosen at startup: OS keychain (default), the `--session-file`
+/// / `TPLC_SESSION_FILE` file store, or an empty legacy store for file mode
+/// (no keychain legacy migration applies there).
+pub enum Backend {
+    Keyring(CredentialStore),
+    File(FileStore),
+    Empty,
+}
+
+impl SecretItems for Backend {
+    fn service(&self) -> &str {
+        match self {
+            Backend::Keyring(s) => SecretItems::service(s),
+            Backend::File(s) => s.path.to_str().unwrap_or("session-file"),
+            Backend::Empty => "",
+        }
+    }
+    fn get(&self, key: &str) -> Result<Option<String>, CliError> {
+        match self {
+            Backend::Keyring(s) => SecretItems::get(s, key),
+            Backend::File(s) => s.get_item(key),
+            Backend::Empty => Ok(None),
+        }
+    }
+    fn get_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, CliError> {
+        match self {
+            Backend::Keyring(s) => SecretItems::get_json(s, key),
+            Backend::File(s) => s.get_json_item(key),
+            Backend::Empty => Ok(None),
+        }
+    }
+    fn set_json<T: Serialize>(&self, key: &str, value: &T) -> Result<(), CliError> {
+        match self {
+            Backend::Keyring(s) => SecretItems::set_json(s, key, value),
+            Backend::File(s) => s.set_json_item(key, value),
+            Backend::Empty => Ok(()),
+        }
+    }
+    fn delete(&self, key: &str) -> Result<bool, CliError> {
+        match self {
+            Backend::Keyring(s) => SecretItems::delete(s, key),
+            Backend::File(s) => s.delete_item(key),
+            Backend::Empty => Ok(false),
+        }
+    }
+    fn migrate_from(&self, legacy: &Self, keys: &[(&str, &str)]) -> Result<usize, CliError> {
+        match (self, legacy) {
+            (Backend::Keyring(store), Backend::Keyring(legacy)) => {
+                SecretItems::migrate_from(store, legacy, keys)
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
 /// The session store: the family service plus the legacy one it migrates
-/// from. `Sessions::new()` binds the OS keychain; `with_stores` is the seam.
-pub struct Sessions<S: SecretItems = CredentialStore> {
+/// from. `Sessions::new()` selects the file store when `TPLC_SESSION_FILE` is
+/// set and the OS keychain otherwise; `with_stores` is the seam.
+pub struct Sessions<S: SecretItems = Backend> {
     store: S,
     legacy: S,
     /// A renewal lock of its own, for a test; `None` is the one every `tplc` process shares.
@@ -228,13 +504,34 @@ impl Default for Sessions {
     }
 }
 
-impl Sessions {
-    /// The real thing: `piekstra.tplc`, migrating from `tplc`.
+impl Sessions<Backend> {
+    /// The real thing: the file store if `--session-file`/`TPLC_SESSION_FILE`
+    /// is set, otherwise the OS keychain (`piekstra.tplc`, migrating from `tplc`).
     pub fn new() -> Self {
-        Sessions::with_stores(
-            CredentialStore::for_binary(BIN),
-            CredentialStore::new(LEGACY_SERVICE),
-        )
+        let path = env::var_os(SESSION_FILE_ENV)
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        Self::with_session_file(path)
+    }
+
+    /// Use a file session store at `path`, or the OS keychain when `None`.
+    /// An empty path is treated as `None`.
+    pub fn with_session_file(path: Option<PathBuf>) -> Self {
+        match path.filter(|p| !p.as_os_str().is_empty()) {
+            Some(path) => Sessions::with_stores(
+                Backend::File(FileStore::new(path)),
+                Backend::Empty,
+            ),
+            None => Sessions::with_stores(
+                Backend::Keyring(CredentialStore::for_binary(BIN)),
+                Backend::Keyring(CredentialStore::new(LEGACY_SERVICE)),
+            ),
+        }
+    }
+
+    /// True when the session items live in a file instead of the OS keychain.
+    pub fn is_file_store(&self) -> bool {
+        matches!(self.store, Backend::File(_))
     }
 }
 
@@ -611,6 +908,45 @@ mod tests {
     #[test]
     fn service_name_follows_the_family_convention() {
         assert_eq!(Sessions::new().service(), "piekstra.tplc");
+    }
+
+    #[test]
+    fn file_session_store_round_trips_without_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("session.json");
+        let sessions = Sessions::with_session_file(Some(path.clone()));
+        assert!(sessions.is_file_store());
+        assert_eq!(sessions.service(), path.to_str().unwrap());
+        assert!(sessions.load().unwrap().is_none());
+
+        let t = tokens("file-token");
+        sessions.store(&t).unwrap();
+        assert_eq!(sessions.load().unwrap().unwrap().token, "file-token");
+        assert!(!sessions.forget_connector_token().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        sessions.clear().unwrap();
+        assert!(!path.exists());
+        assert!(!Sessions::with_session_file(None).is_file_store());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_session_store_refuses_unsafe_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = Sessions::with_session_file(Some(path))
+            .load()
+            .unwrap_err();
+        assert!(err.to_string().contains("expected 0600"), "{err}");
     }
 
     #[test]

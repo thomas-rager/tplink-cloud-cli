@@ -61,6 +61,32 @@ op read … | tplc auth login --stdin --username you@example.com --mfa-code 1234
 login is the verification. `auth set-credential` is always a usage error:
 there is no raw credential to write (the session is minted by the cloud).
 
+### File-backed session (headless hosts / locked desktop keyring)
+
+By default the session tokens live in the OS keychain (`piekstra.tplc`).
+For unattended use on a host whose desktop keyring is locked after boot
+(for example an auto-login server), pass `--session-file <PATH>` or set
+`TPLC_SESSION_FILE=<PATH>`. The same `session` / `mfa_pending` JSON items
+then live in one 0600 JSON file; no keyring or D-Bus is touched in this
+mode, so a cron job or service does not need an unlocked desktop session.
+The path is checked to be a regular file (not a symlink) with no
+group/other permissions; writes go through a 0600 temp file and rename.
+The file holds session tokens (never the password), so protect it like
+the keychain item. The two stores are independent: logging in with
+`--session-file` does not change the keychain session, and vice versa.
+
+```console
+tplc --session-file ~/.config/tplc/session.json auth login
+tplc --session-file ~/.config/tplc/session.json power status "Living Room Lamp"
+# or: TPLC_SESSION_FILE=/path/to/session.json tplc ...
+```
+
+The option is global and also selects the session store for `tplc mcp`
+tools. `tplc mcp --new-token` keeps storing its HTTP bearer token through
+the family keychain store, and `auth logout --forget` in file mode does not
+remove that keychain token. An unsafe or unreadable session file is an
+error (exit 1); a missing one reads as "not logged in".
+
 ## Usage
 
 ```console
